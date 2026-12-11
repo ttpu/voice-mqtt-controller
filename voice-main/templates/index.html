@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice AI Studio</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #09090b; }
+        
+        /* Визуализатор */
+        .bars-container {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 4px;
+            height: 80px;
+            width: 100%;
+            padding: 0 20px;
+        }
+        .bar {
+            flex: 1;
+            max-width: 6px;
+            border-radius: 99px;
+            background: #3f3f46;
+            transition: height 0.08s cubic-bezier(0.34, 1.56, 0.64, 1), background-color 0.1s ease, box-shadow 0.1s ease;
+            height: 4px;
+        }
+        #holdZone, #holdBtn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: none; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+        #holdBtn { outline: none; }
+    </style>
+</head>
+<body class="bg-[#09090b] text-zinc-100 min-h-screen flex items-center justify-center p-4 m-0 overflow-hidden">
+
+    <div id="startOverlay" class="fixed inset-0 bg-[#09090b] z-50 flex flex-col items-center justify-center transition-opacity duration-500">
+        <button id="startBtn" class="bg-zinc-100 text-zinc-900 hover:bg-white font-medium py-3 px-8 rounded-full text-sm transition-all duration-300 shadow-[0_0_20px_rgba(255,255,255,0.1)] hover:shadow-[0_0_30px_rgba(255,255,255,0.2)]">
+            Начать
+        </button>
+    </div>
+
+    <!-- Зона удержания: на всю страницу. Зажал, говоришь, отпустил, и запись уходит на обработку -->
+    <div id="holdZone" class="fixed inset-0 z-0"></div>
+
+    <div class="w-full max-w-3xl h-[85vh] flex flex-col relative justify-center items-center pointer-events-none">
+        
+        <div id="viewVoice" class="flex flex-col items-center justify-center w-full">
+            <div class="bars-container w-full px-6" id="visualizerBars">
+                </div>
+            <div id="holdHint" class="mt-8 text-xs text-zinc-600 tracking-wide transition-colors duration-200">Зажми и говори</div>
+            <button id="holdBtn" type="button" aria-label="Зажми и говори"
+                class="pointer-events-auto mt-6 w-20 h-20 rounded-full border border-zinc-700 bg-zinc-900 text-zinc-400 flex items-center justify-center transition-all duration-200 active:scale-95">
+                <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="pointer-events-none">
+                    <rect x="9" y="3" width="6" height="11" rx="3"></rect>
+                    <path d="M5 11a7 7 0 0 0 14 0"></path>
+                    <path d="M12 18v3"></path>
+                </svg>
+            </button>
+        </div>
+
+    </div>
+
+    <audio id="audioPlayer" class="hidden"></audio>
+
+    {% include 'configurator.html' %}
+
+    <script>
+        // DOM Элементы
+        const startOverlay = document.getElementById('startOverlay');
+        const startBtn = document.getElementById('startBtn');
+        const audioPlayer = document.getElementById('audioPlayer');
+        const holdZone = document.getElementById('holdZone');
+        const holdHint = document.getElementById('holdHint');
+
+        // Генерация баров визуализатора
+        const barsContainer = document.getElementById('visualizerBars');
+        const TOTAL_BARS = 51; 
+
+        barsContainer.innerHTML = '';
+        for (let i = 0; i < TOTAL_BARS; i++) {
+            const bar = document.createElement('div');
+            bar.classList.add('bar');
+            barsContainer.appendChild(bar);
+        }
+        const bars = document.querySelectorAll('.bar');
+
+        // Переменные логики
+        let stream, mediaRecorder;
+        let audioContext, micAnalyser, micDataArray;
+        let botAnalyser, botDataArray;
+        let audioChunks = [];
+
+        let recording = false;       // сейчас зажато и идёт запись
+        let recStart = 0;
+        let isBotTalking = false;    // бот говорит или идёт обработка запроса
+        let turnId = 0;      // номер хода: устаревшие ответы сервера отбрасываются
+        let playId = 0;      // номер проигрывания: onended от старого аудио игнорируется
+
+        // Слишком короткое удержание (случайный тап) не отправляем, мс
+        const MIN_HOLD_MS = 300;
+
+        const HINTS = {
+            idle:      ['Зажми и говори', 'text-zinc-600'],
+            listening: ['Слушаю… отпусти, когда закончишь', 'text-zinc-300'],
+            thinking:  ['Думаю…', 'text-zinc-500'],
+            speaking:  ['Зажми, чтобы перебить', 'text-zinc-600']
+        };
+        function setHint(state) {
+            const [text, cls] = HINTS[state] || HINTS.idle;
+            holdHint.textContent = text;
+            const hb = document.getElementById('holdBtn');
+            if (hb) {
+                const on = state === 'listening';
+                hb.className = 'pointer-events-auto mt-6 w-20 h-20 rounded-full border flex items-center justify-center transition-all duration-200 active:scale-95 ' +
+                    (on ? 'border-zinc-100 bg-zinc-100 text-zinc-900 shadow-[0_0_30px_rgba(255,255,255,0.35)] scale-110'
+                        : 'border-zinc-700 bg-zinc-900 text-zinc-400');
+            }
+            holdHint.className = 'mt-8 text-xs tracking-wide transition-colors duration-200 ' + cls;
+        }
+
+        startBtn.addEventListener('click', async () => {
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ 
+                    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } 
+                });
+            } catch (err) {
+                alert('Нужен микрофон!');
+                return;
+            }
+            startOverlay.style.opacity = '0';
+            setTimeout(() => startOverlay.style.display = 'none', 300);
+            
+            setupAudioNodes();
+            fetchGreeting();
+        });
+
+        function setupAudioNodes() {
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            
+            micAnalyser = audioContext.createAnalyser();
+            const micSource = audioContext.createMediaStreamSource(stream);
+            micSource.connect(micAnalyser);
+            micAnalyser.fftSize = 128; 
+            micDataArray = new Uint8Array(micAnalyser.frequencyBinCount);
+
+            botAnalyser = audioContext.createAnalyser();
+            const botSource = audioContext.createMediaElementSource(audioPlayer);
+            botSource.connect(botAnalyser);
+            botAnalyser.connect(audioContext.destination); 
+            botAnalyser.fftSize = 128;
+            botDataArray = new Uint8Array(botAnalyser.frequencyBinCount);
+
+            requestAnimationFrame(audioLoop);
+        }
+
+        function audioLoop() {
+            if (!audioContext) return;
+
+            if (isBotTalking) {
+                botAnalyser.getByteFrequencyData(botDataArray);
+                updateVisualizer(botDataArray, 'ai');
+            } else {
+                micAnalyser.getByteFrequencyData(micDataArray);
+                // полоски яркие только пока зажато; фоновые звуки еле заметны
+                updateVisualizer(micDataArray, recording ? 'user' : 'idle');
+            }
+
+            requestAnimationFrame(audioLoop);
+        }
+
+        function updateVisualizer(dataArray, speaker) {
+            const totalBars = bars.length;
+            const centerIndex = Math.floor(totalBars / 2);
+            const time = Date.now() / 300; 
+            
+            bars.forEach((bar, index) => {
+                const distanceFromCenter = Math.abs(index - centerIndex);
+                const binIndex = Math.floor(distanceFromCenter * 1.5);
+                const safeBinIndex = Math.min(binIndex, dataArray.length - 1);
+                const taper = 1 - (distanceFromCenter / (centerIndex + 2));
+                
+                let val = dataArray[safeBinIndex] * taper * (speaker === 'idle' ? 0.1 : 1);
+
+                if (val < 2) {
+                    const breatheWave = (Math.sin(time - index * 0.2) + 1) / 2; 
+                    val = breatheWave * 8 * taper; 
+                } else {
+                    const jitter = Math.random() * 6 * taper;
+                    val += jitter;
+                }
+
+                const height = 4 + (val / 255) * 60; 
+                bar.style.height = `${height}px`;
+
+                if (val > 8 && speaker !== 'idle') {
+                    const glowSpread = Math.min(val / 3, 25); 
+                    
+                    if (speaker === 'ai') {
+                        bar.style.background = '#60a5fa'; 
+                        bar.style.boxShadow = `0 0 ${glowSpread}px rgba(96, 165, 250, 0.8)`;
+                    } else {
+                        bar.style.background = '#f4f4f5'; 
+                        bar.style.boxShadow = `0 0 ${glowSpread}px rgba(244, 244, 245, 0.7)`;
+                    }
+                } else {
+                    bar.style.background = '#3f3f46';
+                    bar.style.boxShadow = 'none';
+                }
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // Запись по удержанию
+        // ------------------------------------------------------------------
+        function startHold() {
+            if (recording || !stream) return;
+            if (isBotTalking) interruptBot();   // нажал, пока бот говорит или думает: перебиваем
+
+            const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4']
+                .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+            const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+            mediaRecorder = rec;
+            audioChunks = [];
+            rec.ondataavailable = e => { if (e.data.size > 0) audioChunks.push(e.data); };
+            rec.onstop = () => onHoldFinished(rec);
+            rec.start();
+            recording = true;
+            recStart = Date.now();
+            setHint('listening');
+        }
+
+        function endHold() {
+            if (!recording) return;
+            recording = false;
+            if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.stop();
+        }
+
+        function onHoldFinished(rec) {
+            const ms = Date.now() - recStart;
+            const type = rec.mimeType || 'audio/webm';
+            const blob = new Blob(audioChunks, { type });
+            if (ms < MIN_HOLD_MS || blob.size < 1000) {
+                console.log(`[PTT] слишком коротко (${ms} мс), не отправляю`);
+                setHint('idle');
+                return;
+            }
+            console.log(`[PTT] отправляю ${ms} мс, ${blob.size} байт`);
+            sendAudioToServer(blob, type);
+        }
+
+        // Зажатие мышью или пальцем в любом месте страницы
+        holdZone.addEventListener('pointerdown', e => {
+            if (e.button !== undefined && e.button !== 0) return;
+            try { holdZone.setPointerCapture(e.pointerId); } catch (_) {}
+            startHold();
+        });
+        ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => holdZone.addEventListener(t, endHold));
+        holdZone.addEventListener('contextmenu', e => e.preventDefault());
+
+        // Кнопка с микрофоном: то же удержание (удобно на телефоне)
+        const holdBtn = document.getElementById('holdBtn');
+        holdBtn.addEventListener('pointerdown', e => {
+            if (e.button !== undefined && e.button !== 0) return;
+            try { holdBtn.setPointerCapture(e.pointerId); } catch (_) {}
+            startHold();
+        });
+        ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => holdBtn.addEventListener(t, endHold));
+        holdBtn.addEventListener('contextmenu', e => e.preventDefault());
+        holdBtn.addEventListener('keydown', e => { if (e.code === 'Space' || e.code === 'Enter') e.preventDefault(); });
+        window.addEventListener('blur', endHold);
+
+        // Пробел работает так же, как удержание мышью
+        const _typing = e => /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '');
+        const _cfgOpen = () => { const c = document.getElementById('cfgRoot'); return c && !c.classList.contains('hidden'); };
+        window.addEventListener('keydown', e => {
+            if (e.code !== 'Space' || e.repeat || _typing(e) || _cfgOpen() || startOverlay.style.display !== 'none' && startOverlay.style.opacity !== '0' && !stream) return;
+            e.preventDefault();
+            startHold();
+        });
+        window.addEventListener('keyup', e => {
+            if (e.code !== 'Space' || _typing(e)) return;
+            e.preventDefault();
+            endHold();
+        });
+
+        function interruptBot() {
+            turnId++; playId++;
+            audioPlayer.pause();
+            audioPlayer.currentTime = 0;
+            isBotTalking = false;
+        }
+
+        async function fetchGreeting() {
+            isBotTalking = true;
+            setHint('speaking');
+            try {
+                const res = await fetch('/greet');
+                const data = await res.json();
+                playBotAudio(data.audio);
+            } catch (err) {
+                resetToListening();
+            }
+        }
+
+        async function sendAudioToServer(blob, type) {
+            const myTurn = ++turnId;
+            isBotTalking = true; 
+            setHint('thinking');
+            const ext = /ogg/.test(type) ? 'ogg' : /mp4/.test(type) ? 'mp4' : 'webm';
+            const formData = new FormData();
+            formData.append('audio', blob, 'record.' + ext);
+
+            try {
+                const response = await fetch('/process', { method: 'POST', body: formData });
+                const data = await response.json();
+                if (myTurn !== turnId) return; // пользователь перебил, пока шёл запрос: ответ устарел
+
+                if (response.ok) {
+                    if (data.status === 'silence') {
+                        resetToListening();
+                        return;
+                    }
+                    playBotAudio(data.audio);
+                } else {
+                    resetToListening();
+                }
+            } catch (err) {
+                if (myTurn === turnId) resetToListening();
+            }
+        }
+
+        async function playBotAudio(base64Audio) {
+            try {
+                if (audioContext.state === 'suspended') await audioContext.resume();
+
+                const myPlay = ++playId;
+                isBotTalking = true;
+                setHint('speaking');
+                audioPlayer.onended = () => { if (myPlay === playId) resetToListening(); };
+                audioPlayer.onerror = () => {
+                    console.error('audio error', audioPlayer.error);
+                    alert('Ошибка аудио-элемента: ' + (audioPlayer.error ? audioPlayer.error.message : 'unknown'));
+                    resetToListening();
+                };
+                audioPlayer.src = "data:audio/mpeg;base64," + base64Audio;
+                await audioPlayer.play();
+                console.log('Бот говорит, audioContext:', audioContext.state);
+            } catch (err) {
+                console.error('Ошибка воспроизведения:', err);
+                alert('Не могу проиграть звук: ' + err.name + ' - ' + err.message);
+                resetToListening();
+            }
+        }
+
+        // Таймер на ESP32 закончился: пока бот молчит и ты не зажимаешь, сервер сам отдаёт озвучку
+        setInterval(async () => {
+            if (!audioContext || isBotTalking || recording) return;
+            try {
+                const res = await fetch('/alerts');
+                const data = await res.json();
+                if (data.status !== 'alert' || isBotTalking || recording) return;
+                playBotAudio(data.audio);
+            } catch (err) { /* сервер недоступен, попробуем в следующий раз */ }
+        }, 2000);
+
+        function resetToListening() {
+            isBotTalking = false;
+            if (!recording) setHint('idle');
+        }
+    </script>
+</body>
+</html>

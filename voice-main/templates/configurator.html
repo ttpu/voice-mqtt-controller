@@ -1,0 +1,409 @@
+{% raw %}
+<div id="cfgRoot" class="hidden fixed inset-0 z-[60] bg-black/70 backdrop-blur-sm items-center justify-center p-4">
+  <div class="w-full max-w-4xl h-[86vh] bg-[#0c0c0f] border border-zinc-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+    <div class="flex items-center justify-between px-5 py-3 border-b border-zinc-800">
+      <div class="flex items-center gap-3">
+        <div class="font-medium text-sm">Конфигуратор</div>
+        <div id="cfgBadge" class="flex items-center gap-2 text-xs text-zinc-500"></div>
+      </div>
+      <div class="flex items-center gap-3 text-xs text-zinc-600">
+        <span>Esc закрыть</span>
+        <button data-act="close" class="w-7 h-7 rounded-lg hover:bg-zinc-800 text-zinc-400 text-lg leading-none">&times;</button>
+      </div>
+    </div>
+    <div id="cfgTabs" class="flex gap-1 px-4 pt-3 border-b border-zinc-800"></div>
+    <div id="cfgBody" class="flex-1 overflow-y-auto p-5"></div>
+    <div id="cfgToast" class="hidden mx-5 mb-4 px-3 py-2 rounded-lg text-xs"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const $ = (s, r = document) => r.querySelector(s);
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const INPUT = 'w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-1.5 text-sm text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500';
+  const BTN = 'px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ';
+  const B1 = BTN + 'bg-zinc-100 text-zinc-900 hover:bg-white';
+  const B2 = BTN + 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700';
+  const B3 = BTN + 'bg-red-950 text-red-300 hover:bg-red-900';
+  const LED = {red:'#ef4444', green:'#22c55e', blue:'#3b82f6', yellow:'#eab308'};
+  const LEDRU = {red:'красный', green:'зелёный', blue:'синий', yellow:'жёлтый'};
+  const TABS = [['devices','Устройства'], ['iot','Таймер и мотор'], ['topics','Топики брокера'], ['notes','Заметки'], ['settings','Настройки']];
+  const CFG_LABELS = {
+    my_name: ['Моё имя в топиках', 'Префикс ttpu/<имя>/ для свободной публикации. Топики уже созданных устройств не меняет.'],
+    friend_name: ['Имя друга', 'Для справки и голосовых команд про стенд друга.'],
+    scan_seconds: ['Сколько слушать при скане, с', '0 до 10'],
+    active_window: ['Окно «активного» топика, с', 'Топик активен, если сообщение было не дальше стольких секунд назад.'],
+    confirm_foreign_topics: ['Спрашивать перед отправкой в чужие топики', 'Если выключить, бот будет писать в незарегистрированные топики без вопроса.']
+  };
+
+  let S = null, loadedAt = 0, tab = 'devices', editing = null, adding = null, filter = '', isOpen = false, timer = null;
+  const root = $('#cfgRoot'), body = $('#cfgBody');
+
+  // ---------------------------------------------------------------- сеть
+  async function api(method, url, data) {
+    try {
+      const r = await fetch(url, {method, headers: {'Content-Type': 'application/json'}, body: data ? JSON.stringify(data) : undefined});
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.ok === false) { toast(d.error || ('Ошибка ' + r.status), true); return null; }
+      return d;
+    } catch (e) { toast('Нет связи с сервером', true); return null; }
+  }
+  async function load() {
+    try { const r = await fetch('/api/state'); S = await r.json(); loadedAt = Date.now(); return true; }
+    catch (e) { toast('Нет связи с сервером', true); return false; }
+  }
+  let toastT = null;
+  function toast(msg, bad) {
+    const t = $('#cfgToast');
+    t.textContent = msg;
+    t.className = 'mx-5 mb-4 px-3 py-2 rounded-lg text-xs ' + (bad ? 'bg-red-950 text-red-300' : 'bg-emerald-950 text-emerald-300');
+    clearTimeout(toastT);
+    toastT = setTimeout(() => t.classList.add('hidden'), bad ? 6000 : 2500);
+  }
+
+  // ---------------------------------------------------------------- утилиты
+  function ago(ts) {
+    if (!ts) return 'не обновлялось';
+    const s = Math.max(0, Math.round(S.now - ts));
+    if (s < 90) return s + ' с назад';
+    if (s < 5400) return Math.round(s / 60) + ' мин назад';
+    return Math.round(s / 3600) + ' ч назад';
+  }
+  const list = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+  function suggestName(t) {
+    const base = t.split('/').slice(-2).join('_').toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'device';
+    let n = base, i = 2;
+    while (S.devices[n]) n = base + '_' + (i++);
+    return n;
+  }
+
+  // ---------------------------------------------------------------- отрисовка
+  function renderHeader() {
+    const l = S.live;
+    $('#cfgBadge').innerHTML = `<span class="inline-block w-2 h-2 rounded-full ${l.connected ? 'bg-emerald-500' : 'bg-red-500'}"></span>
+      <span>${esc(l.broker)} · ${l.connected ? 'на связи' : 'нет связи'} · топиков: ${l.total}</span>`;
+    $('#cfgTabs').innerHTML = TABS.map(([id, name]) =>
+      `<button data-act="tab" data-tab="${id}" class="px-3 py-2 text-xs rounded-t-lg border-b-2 ${tab === id ? 'border-zinc-100 text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-300'}">${name}</button>`).join('');
+  }
+
+  function formHtml(mode, d) {
+    const edit = mode === 'edit';
+    return `<div data-form="${mode}" class="rounded-xl border border-zinc-700 bg-zinc-900 p-4 mb-3 space-y-3">
+      <div class="text-xs text-zinc-400">${edit ? 'Правка устройства' : 'Новое устройство'}</div>
+      <div class="grid grid-cols-2 gap-3">
+        <label class="text-xs text-zinc-500">Имя (латиницей)<input data-f="name" class="${INPUT} mt-1" value="${esc(d.name)}" ${edit ? 'disabled' : ''} placeholder="room_light"></label>
+        <label class="text-xs text-zinc-500">Топик<input data-f="topic" class="${INPUT} mt-1 font-mono" value="${esc(d.topic)}" placeholder="ttpu/bahodir/room"></label>
+        <label class="text-xs text-zinc-500">Тип<select data-f="kind" class="${INPUT} mt-1">
+          <option value="sensor" ${d.kind !== 'leds' ? 'selected' : ''}>sensor: любое значение</option>
+          <option value="leds" ${d.kind === 'leds' ? 'selected' : ''}>leds: 4 лампы red/green/blue/yellow</option></select></label>
+        <label class="text-xs text-zinc-500">Описание<input data-f="description" class="${INPUT} mt-1" value="${esc(d.description)}"></label>
+        <label class="text-xs text-zinc-500">Допустимые значения (через запятую, пусто = любые)<input data-f="allowed" class="${INPUT} mt-1" value="${esc((d.allowed || []).join(', '))}" placeholder="on, off"></label>
+        <label class="text-xs text-zinc-500">Как называть голосом (через запятую)<input data-f="aliases" class="${INPUT} mt-1" value="${esc((d.aliases || []).join(', '))}" placeholder="вентилятор, кулер"></label>
+      </div>
+      <label class="flex items-center gap-2 text-xs text-zinc-400"><input type="checkbox" data-f="writable" ${d.writable !== false ? 'checked' : ''}> Можно писать в топик (иначе только чтение)</label>
+      <div class="flex gap-2"><button data-act="${edit ? 'save-edit' : 'save-add'}" data-name="${esc(d.name)}" class="${B1}">Сохранить</button><button data-act="cancel" class="${B2}">Отмена</button></div>
+    </div>`;
+  }
+
+  function deviceCard(name, d) {
+    if (editing === name) return formHtml('edit', Object.assign({name}, d));
+    let state;
+    if (d.kind === 'leds') {
+      state = '<div class="flex items-center gap-2">' + Object.keys(LED).map(c => {
+        const on = d.state && d.state[c];
+        return `<button data-act="toggle-led" data-name="${esc(name)}" data-color="${c}" title="${LEDRU[c]}: ${on ? 'горит' : 'не горит'} (правка памяти, на устройство не отправляется)"
+          class="w-7 h-7 rounded-full border transition-all" style="${on ? `background:${LED[c]};border-color:${LED[c]};box-shadow:0 0 12px ${LED[c]}99` : 'background:#18181b;border-color:#3f3f46'}"></button>`;
+      }).join('') + '<span class="text-xs text-zinc-600 ml-1">клик = поправить память</span></div>';
+    } else {
+      state = `<div class="flex items-center gap-2"><input data-statetext class="${INPUT} max-w-xs" value="${esc(d.state)}">
+        <button data-act="set-text" data-name="${esc(name)}" class="${B2}">Поправить память</button></div>`;
+    }
+    const src = {manual: 'поправлено вручную', command: 'по отправленной команде', broker: 'из брокера'}[d.state_source] || '';
+    let send = '';
+    if (d.writable !== false) {
+      const field = (d.allowed && d.allowed.length)
+        ? `<select data-send class="${INPUT} max-w-[220px]">${d.allowed.map(a => `<option>${esc(a)}</option>`).join('')}</select>`
+        : `<input data-send class="${INPUT} max-w-[220px]" placeholder="значение">`;
+      send = `<div class="flex items-center gap-2 mt-3">${field}<button data-act="send" data-name="${esc(name)}" class="${B1}">Отправить на устройство</button></div>`;
+    }
+    return `<div data-dev="${esc(name)}" class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 mb-3">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <div class="flex items-center gap-2"><span class="font-medium text-sm">${esc(name)}</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">${esc(d.kind)}</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded ${d.writable !== false ? 'bg-emerald-950 text-emerald-400' : 'bg-zinc-800 text-zinc-500'}">${d.writable !== false ? 'чтение и запись' : 'только чтение'}</span></div>
+          <div class="font-mono text-xs text-zinc-400 mt-1">${esc(d.topic)}</div>
+          ${d.description ? `<div class="text-xs text-zinc-500 mt-1">${esc(d.description)}</div>` : ''}
+          ${(d.aliases || []).length ? `<div class="text-xs text-zinc-600 mt-1">голосом: ${esc(d.aliases.join(', '))}</div>` : ''}
+        </div>
+        <div class="flex gap-2 shrink-0"><button data-act="edit" data-name="${esc(name)}" class="${B2}">Править</button><button data-act="del" data-name="${esc(name)}" class="${B3}">Удалить</button></div>
+      </div>
+      <div class="mt-3">${state}<div class="text-[11px] text-zinc-600 mt-1">${ago(d.state_ts)}${src ? ', ' + src : ''}</div></div>
+      ${send}
+    </div>`;
+  }
+
+  function renderDevices() {
+    const names = Object.keys(S.devices);
+    body.innerHTML = `<div class="flex items-center justify-between mb-3"><div class="text-xs text-zinc-500">Устройств: ${names.length}. Память подставляется боту в каждый запрос.</div>
+      <button data-act="add" class="${B1}">+ Устройство</button></div>`
+      + (adding ? formHtml('add', adding) : '')
+      + names.map(n => deviceCard(n, S.devices[n])).join('');
+  }
+
+  function topicRows() {
+    const q = filter.trim().toLowerCase();
+    const rows = S.live.topics.filter(t => !q || t.topic.toLowerCase().includes(q) || t.payload.toLowerCase().includes(q));
+    if (!rows.length) return '<div class="text-xs text-zinc-600 py-6 text-center">Ничего не найдено</div>';
+    return rows.map(t => `<div class="flex items-center gap-3 py-2 border-b border-zinc-900">
+      <div class="min-w-0 flex-1"><div class="font-mono text-xs text-zinc-200 truncate">${esc(t.topic)}</div>
+        <div class="text-xs text-zinc-500 truncate">${esc(t.payload) || '<пусто>'}</div></div>
+      <div class="text-[11px] text-zinc-600 shrink-0 w-24 text-right">${t.age < 90 ? Math.round(t.age) + ' с' : Math.round(t.age / 60) + ' мин'} · ${t.count}×</div>
+      <div class="shrink-0 w-32 text-right">${t.registered_as
+        ? `<span class="text-[11px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-400">${esc(t.registered_as)}</span>`
+        : `<button data-act="adopt" data-topic="${esc(t.topic)}" class="${B2}">В устройства</button>`}</div></div>`).join('');
+  }
+  function renderTopics(shell) {
+    if (shell) {
+      body.innerHTML = `<input id="cfgFilter" class="${INPUT} mb-3" placeholder="Фильтр по топику или значению" value="${esc(filter)}">
+        <div class="text-[11px] text-zinc-600 mb-2">Брокер общий, тут видны и чужие топики. Обновляется каждые 2 секунды.</div><div id="cfgTopicList"></div>`;
+    }
+    $('#cfgTopicList').innerHTML = topicRows();
+  }
+
+  function renderNotes() {
+    body.innerHTML = `<div class="flex gap-2 mb-4"><input id="cfgNote" class="${INPUT}" placeholder="Новая заметка, например: стенд друга по средам выключен"><button data-act="note-add" class="${B1}">Добавить</button></div>`
+      + (S.notes.length ? S.notes.slice().reverse().map(n => `<div class="flex items-start justify-between gap-3 py-2 border-b border-zinc-900">
+          <div class="text-sm text-zinc-300"><span class="text-zinc-600 text-xs mr-2">#${n.id}</span>${esc(n.text)}</div>
+          <button data-act="note-del" data-id="${n.id}" class="${B3}">Забыть</button></div>`).join('')
+        : '<div class="text-xs text-zinc-600 py-6 text-center">Заметок нет</div>');
+  }
+
+  function renderSettings() {
+    body.innerHTML = '<div class="space-y-4 max-w-xl">' + Object.keys(S.config_types).map(k => {
+      const [label, hint] = CFG_LABELS[k] || [k, ''];
+      const t = S.config_types[k], v = S.config[k];
+      const input = t === 'bool'
+        ? `<input type="checkbox" data-cfg="${k}" data-type="bool" ${v ? 'checked' : ''}>`
+        : `<input data-cfg="${k}" data-type="${t}" type="${t === 'float' ? 'number' : 'text'}" step="any" class="${INPUT} max-w-xs" value="${esc(v)}">`;
+      return `<div><label class="flex items-center gap-3 text-sm text-zinc-300">${t === 'bool' ? input : ''}${esc(label)}</label>
+        ${t === 'bool' ? '' : '<div class="mt-1">' + input + '</div>'}<div class="text-[11px] text-zinc-600 mt-1">${esc(hint)}</div></div>`;
+    }).join('') + '</div>';
+  }
+
+  // ---------------------------------------------------------------- таймер, моторчик, зуммер
+  const kv = s => { const o = {}; String(s || '').split(/\s+/).forEach(p => { const i = p.indexOf('='); if (i > 0) o[p.slice(0, i)] = p.slice(i + 1); }); return o; };
+  const mmss = sec => {
+    sec = Math.max(0, Math.round(sec));
+    const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60, s = sec % 60, p = n => String(n).padStart(2, '0');
+    return (h ? h + ':' : '') + p(m) + ':' + p(s);
+  };
+  const TTXT = {idle: 'остановлен', running: 'идёт', paused: 'на паузе', done: 'время вышло'};
+  const MTXT = {idle: 'стоит', moving: 'движется', sweep: 'качается'};
+
+  function renderIot() {
+    const send = (dev, payload, label, cls) => `<button data-act="iot" data-dev="${dev}" data-payload="${payload}" class="${cls || B2}">${label}</button>`;
+    body.innerHTML = `<div class="flex items-center justify-between mb-3">
+        <div class="text-xs text-zinc-500">Живое состояние присылает сама ESP32 (топики timer/state и servo/state).</div>
+        <button data-act="iot-refresh" class="${B2}">Запросить у ESP32</button></div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div class="text-xs text-zinc-500 mb-1">Таймер</div>
+          <div id="iotTBig" class="text-4xl font-semibold tabular-nums">--:--</div>
+          <div id="iotTSub" class="text-xs text-zinc-500 mt-1">нет данных</div>
+          <div class="h-1.5 rounded-full bg-zinc-800 mt-3 overflow-hidden"><div id="iotTBar" class="h-full bg-zinc-100 transition-all duration-500" style="width:0%"></div></div>
+          <div class="flex flex-wrap gap-2 mt-4">
+            ${[30, 60, 300, 600].map(s => `<button data-act="iot-quick" data-sec="${s}" class="${B2}">${s < 60 ? s + ' с' : (s / 60) + ' мин'}</button>`).join('')}
+          </div>
+          <div class="grid grid-cols-2 gap-2 mt-3">
+            <input id="iotDur" class="${INPUT}" placeholder="90, 5m, 1m30, 1:30">
+            <select id="iotThen" class="${INPUT}">
+              <option value="beep">по окончании: писк</option>
+              <option value="open">открыть мотор</option>
+              <option value="close">закрыть мотор</option>
+              <option value="beep+open">писк и открыть</option>
+              <option value="leds">зажечь лампы</option>
+              <option value="none">тихо</option></select>
+          </div>
+          <div class="flex flex-wrap gap-2 mt-3">
+            <button data-act="iot-start" class="${B1}">Старт</button>
+            <button data-act="iot-add" class="${B2}">+ время</button>
+            ${send('timer', 'pause', 'Пауза')}${send('timer', 'resume', 'Продолжить')}${send('timer', 'stop', 'Стоп', B3)}
+          </div>
+        </div>
+        <div class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div class="text-xs text-zinc-500 mb-1">Моторчик (серво)</div>
+          <div id="iotSBig" class="text-4xl font-semibold tabular-nums">--°</div>
+          <div id="iotSSub" class="text-xs text-zinc-500 mt-1">нет данных</div>
+          <div class="h-1.5 rounded-full bg-zinc-800 mt-3 overflow-hidden"><div id="iotSBar" class="h-full bg-sky-400 transition-all duration-300" style="width:0%"></div></div>
+          <div class="flex flex-wrap gap-2 mt-4">
+            ${send('servo', 'open', 'Открыть', B1)}${send('servo', 'close', 'Закрыть')}${send('servo', 'center', 'Центр')}${send('servo', 'sweep', 'Качать')}${send('servo', 'stop', 'Стоп', B3)}
+          </div>
+          <div class="flex items-center gap-2 mt-3">
+            <input id="iotAngle" type="range" min="0" max="180" value="90" class="flex-1">
+            <span id="iotAngleVal" class="text-xs text-zinc-400 w-10 text-right tabular-nums">90°</span>
+            <button data-act="iot-angle" class="${B2}">Повернуть</button>
+          </div>
+          <div class="flex items-center gap-2 mt-3">
+            <input id="iotHold" class="${INPUT} max-w-[110px]" placeholder="сек" inputmode="numeric">
+            <button data-act="iot-hold" class="${B2}">Открыть и сам закроется</button>
+          </div>
+          <div class="flex gap-2 mt-3">${send('servo', 'speed fast', 'Быстро')}${send('servo', 'speed normal', 'Обычно')}${send('servo', 'speed slow', 'Медленно')}</div>
+        </div>
+      </div>
+      <div class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 mt-3">
+        <div class="text-xs text-zinc-500 mb-2">Зуммер</div>
+        <div class="flex flex-wrap gap-2">${send('buzzer', 'beep', 'Писк')}${send('buzzer', 'beep 3', '3 писка')}${send('buzzer', 'alarm', 'Сирена')}${send('buzzer', 'off', 'Тихо', B3)}</div>
+      </div>`;
+    updateIot();
+  }
+
+  // обновляет только цифры, поля ввода не трогает; секунды таймера досчитываются локально между опросами
+  function updateIot() {
+    if (!S || tab !== 'iot' || !$('#iotTBig')) return;
+    const nowSrv = S.now + (Date.now() - loadedAt) / 1000;
+    const td = S.devices.timer_state || {}, sd = S.devices.servo_state || {};
+    const t = kv(td.state), s = kv(sd.state);
+    const tAge = td.state_ts ? nowSrv - td.state_ts : null;
+    const total = Number(t.total) || 0;
+    let left = Number(t.left) || 0;
+    if (t.state === 'running' && tAge != null) left = Math.max(0, left - tAge);
+    $('#iotTBig').textContent = t.state ? mmss(left) : '--:--';
+    let sub = t.state ? (TTXT[t.state] || t.state) : 'нет данных от ESP32';
+    if (t.state && total) sub += ' · всего ' + mmss(total);
+    if (t.then && t.state !== 'idle') sub += ' · потом: ' + t.then;
+    if (t.state === 'running' && tAge != null && tAge > 15) sub += ' · давно нет вестей от ESP32';
+    $('#iotTSub').textContent = sub;
+    $('#iotTBar').style.width = (total && t.state && t.state !== 'idle' ? Math.min(100, 100 * (1 - left / total)) : 0) + '%';
+    const ang = s.angle != null ? Number(s.angle) : null;
+    $('#iotSBig').textContent = ang != null ? ang + '°' : '--°';
+    $('#iotSSub').textContent = s.mode
+      ? (MTXT[s.mode] || s.mode) + (s.mode === 'moving' && s.target != null ? ' → ' + s.target + '°' : '')
+      : 'нет данных от ESP32';
+    $('#iotSBar').style.width = (ang != null ? ang / 180 * 100 : 0) + '%';
+  }
+  setInterval(() => { if (isOpen && tab === 'iot') updateIot(); }, 500);
+
+  function renderBody(shell) {
+    if (tab === 'devices') renderDevices();
+    else if (tab === 'iot') renderIot();
+    else if (tab === 'topics') renderTopics(shell);
+    else if (tab === 'notes') renderNotes();
+    else renderSettings();
+  }
+  async function refresh() { if (await load()) { renderHeader(); renderBody(true); } }
+
+  // автообновление: не затираем формы и поля, пока пользователь что-то вводит
+  async function poll() {
+    if (!isOpen) return;
+    if (!(await load())) return;
+    renderHeader();
+    if (tab === 'topics') renderTopics(false);
+    else if (tab === 'iot') updateIot();
+    else if (tab === 'devices' && !editing && !adding && !body.contains(document.activeElement)) renderDevices();
+  }
+
+  // ---------------------------------------------------------------- открытие
+  function setOpen(v) {
+    isOpen = v;
+    root.classList.toggle('hidden', !v);
+    root.classList.toggle('flex', v);
+    clearInterval(timer);
+    if (v) { refresh(); timer = setInterval(poll, 2000); }
+  }
+
+  window.addEventListener('keydown', e => {
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && (e.code === 'KeyP' || (e.key || '').toLowerCase() === 'p')) {
+      e.preventDefault(); e.stopPropagation(); setOpen(!isOpen);
+    } else if (e.key === 'Escape' && isOpen) { setOpen(false); }
+  }, true);
+  root.addEventListener('mousedown', e => { if (e.target === root) setOpen(false); });
+
+  // ---------------------------------------------------------------- действия
+  function readForm(form) {
+    const g = n => form.querySelector(`[data-f="${n}"]`);
+    return {name: g('name').value.trim(), topic: g('topic').value.trim(), kind: g('kind').value,
+      description: g('description').value.trim(), allowed: list(g('allowed').value),
+      aliases: list(g('aliases').value), writable: g('writable').checked};
+  }
+
+  root.addEventListener('click', async e => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const act = el.dataset.act, name = el.dataset.name;
+    if (act === 'close') return setOpen(false);
+    if (act.startsWith('iot')) {
+      const sendIot = async (dev, payload) => {
+        const r = await api('POST', `/api/devices/${dev}/send`, {payload});
+        if (r) { toast('Отправлено: ' + payload); setTimeout(poll, 700); setTimeout(poll, 2200); }
+      };
+      const val = id => ($(id) ? $(id).value.trim() : '');
+      const then = () => val('#iotThen') || 'beep';
+      if (act === 'iot') return sendIot(el.dataset.dev, el.dataset.payload);
+      if (act === 'iot-quick') return sendIot('timer', `start ${el.dataset.sec} ${then()}`);
+      if (act === 'iot-start' || act === 'iot-add') {
+        const d = val('#iotDur');
+        if (!d) return toast('Введи время, например 90, 5m, 1m30 или 1:30', true);
+        return sendIot('timer', act === 'iot-start' ? `start ${d} ${then()}` : `add ${d}`);
+      }
+      if (act === 'iot-angle') return sendIot('servo', `angle ${val('#iotAngle')}`);
+      if (act === 'iot-hold') { const h = val('#iotHold'); return sendIot('servo', /^\d+$/.test(h) ? `open ${h}` : 'open'); }
+      if (act === 'iot-refresh') { toast('Запрос ушёл на ESP32'); await api('GET', '/api/timer'); return poll(); }
+    }
+    if (act === 'tab') { tab = el.dataset.tab; editing = null; adding = null; renderHeader(); return renderBody(true); }
+    if (act === 'add') { adding = {kind: 'sensor', writable: true, allowed: [], aliases: []}; return renderDevices(); }
+    if (act === 'cancel') { editing = null; adding = null; return renderDevices(); }
+    if (act === 'edit') { editing = name; adding = null; return renderDevices(); }
+    if (act === 'adopt') {
+      const t = el.dataset.topic;
+      adding = {name: suggestName(t), topic: t, kind: 'sensor', writable: false, allowed: [], aliases: [], description: ''};
+      editing = null; tab = 'devices'; renderHeader(); return renderDevices();
+    }
+    if (act === 'save-add') {
+      const r = await api('POST', '/api/devices', readForm(el.closest('[data-form]')));
+      if (r) { adding = null; toast('Устройство добавлено'); refresh(); }
+    } else if (act === 'save-edit') {
+      const f = readForm(el.closest('[data-form]')); delete f.name;
+      const r = await api('PATCH', '/api/devices/' + encodeURIComponent(name), f);
+      if (r) { editing = null; toast('Сохранено'); refresh(); }
+    } else if (act === 'del') {
+      if (!confirm(`Удалить устройство «${name}» из памяти? Само устройство не затрагивается.`)) return;
+      if (await api('DELETE', '/api/devices/' + encodeURIComponent(name))) { toast('Удалено'); refresh(); }
+    } else if (act === 'toggle-led') {
+      const c = el.dataset.color, cur = !!(S.devices[name].state || {})[c];
+      if (await api('POST', `/api/devices/${encodeURIComponent(name)}/state`, {leds: {[c]: !cur}})) refresh();
+    } else if (act === 'set-text') {
+      const v = el.closest('[data-dev]').querySelector('[data-statetext]').value;
+      if (await api('POST', `/api/devices/${encodeURIComponent(name)}/state`, {value: v})) { toast('Память поправлена, на устройство ничего не отправлено'); refresh(); }
+    } else if (act === 'send') {
+      const v = el.closest('[data-dev]').querySelector('[data-send]').value;
+      if (!v.trim()) return toast('Пустое значение', true);
+      const r = await api('POST', `/api/devices/${encodeURIComponent(name)}/send`, {payload: v});
+      if (r) { toast('Отправлено: ' + v); refresh(); }
+    } else if (act === 'note-add') {
+      const inp = $('#cfgNote'), text = inp.value.trim();
+      if (text && await api('POST', '/api/notes', {text})) refresh();
+    } else if (act === 'note-del') {
+      if (await api('DELETE', '/api/notes/' + el.dataset.id)) refresh();
+    }
+  });
+
+  root.addEventListener('input', e => {
+    if (e.target.id === 'cfgFilter') { filter = e.target.value; $('#cfgTopicList').innerHTML = topicRows(); }
+    if (e.target.id === 'iotAngle') { $('#iotAngleVal').textContent = e.target.value + '°'; }
+  });
+  root.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target.id === 'cfgNote') { e.preventDefault(); root.querySelector('[data-act="note-add"]').click(); }
+  });
+  root.addEventListener('change', async e => {
+    const k = e.target.dataset.cfg;
+    if (!k) return;
+    const v = e.target.dataset.type === 'bool' ? e.target.checked : e.target.value;
+    const r = await api('POST', '/api/config', {key: k, value: v});
+    if (r) toast('Настройка сохранена');
+    refresh();
+  });
+})();
+</script>
+{% endraw %}

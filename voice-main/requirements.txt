@@ -1,0 +1,6 @@
+flask
+groq
+requests
+python-dotenv
+gunicorn
+paho-mqtt
